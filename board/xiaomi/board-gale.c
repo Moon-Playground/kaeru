@@ -8,6 +8,7 @@
 // Stage 1 loads the payload into the heap. Keep LK's relative calls local
 // and use absolute tail branches to reach the payload, preserving lr/r0-r3.
 static uint32_t lock_state_veneer;
+static uint32_t load_ramdisk_veneer;
 #ifdef CONFIG_RECOVERY_CMDLINE_PATCH
 static uint32_t recovery_veneer;
 
@@ -47,6 +48,100 @@ static void install_veneer(uint32_t slot, void* target) {
     WRITE16(slot + 6, 0xBF00);    // nop
     WRITE32(slot + 8, (uint32_t)target | 1);
     arch_sync_cache_range(slot, 12);
+}
+
+#define G_BOOT_INFO_ADDR 0x4C58E7EC
+#define ORIG_LOAD_RAMDISK 0x4C450A60
+#define ORIG_MEMCPY 0x4C43DAC0
+#define VENDOR_RAMDISK_TYPE_RECOVERY 2
+
+static inline void *lk_memcpy(void *dst, const void *src, uint32_t sz) {
+    return ((void *(*)(void *, const void *, uint32_t))ORIG_MEMCPY)(dst, src, sz);
+}
+
+static inline uint32_t align_up(uint32_t val, uint32_t page_size) {
+    return (val + page_size - 1) & ~(page_size - 1);
+}
+
+static int load_ramdisk_hook(uint32_t *out_addr, uint32_t *out_sz) {
+    uint32_t hdr_version = *(volatile uint32_t *)(G_BOOT_INFO_ADDR + 0x18);
+    if (hdr_version != 4) {
+        return ((int (*)(uint32_t *, uint32_t *))(ORIG_LOAD_RAMDISK | 1))(out_addr, out_sz);
+    }
+
+    const uint8_t *boot = (const uint8_t *)(*(volatile uint32_t *)(G_BOOT_INFO_ADDR + 0x1C));
+    const uint8_t *vendor_boot = (const uint8_t *)(*(volatile uint32_t *)(G_BOOT_INFO_ADDR + 0x20));
+    uint32_t kernel_size = *(volatile uint32_t *)(G_BOOT_INFO_ADDR + 0x24);
+    uint32_t dtb_size = *(volatile uint32_t *)(G_BOOT_INFO_ADDR + 0x30);
+    uint32_t page_size = *(volatile uint32_t *)(G_BOOT_INFO_ADDR + 0x40);
+    uint32_t ramdisk_addr = *(volatile uint32_t *)(G_BOOT_INFO_ADDR + 0x4C);
+    uint32_t boot_ramdisk_sz = *(volatile uint32_t *)(G_BOOT_INFO_ADDR + 0x50);
+    uint32_t vendor_ramdisk_sz = *(volatile uint32_t *)(G_BOOT_INFO_ADDR + 0x54);
+
+    if (!vendor_boot || !ramdisk_addr || !page_size) {
+        return ((int (*)(uint32_t *, uint32_t *))(ORIG_LOAD_RAMDISK | 1))(out_addr, out_sz);
+    }
+
+    const uint8_t *vendor_ramdisk_base = vendor_boot + align_up(0x850, page_size);
+    uint32_t entry_num = *(const uint32_t *)(vendor_boot + 0x844);
+    uint32_t entry_size = *(const uint32_t *)(vendor_boot + 0x848);
+    uint8_t *dst = (uint8_t *)ramdisk_addr;
+    uint32_t total = 0;
+    const uint8_t *table_base = NULL;
+
+    if (entry_num > 0 && entry_size >= 44) {
+        table_base = vendor_ramdisk_base +
+                     align_up(vendor_ramdisk_sz, page_size) +
+                     align_up(dtb_size, page_size);
+        int is_recovery = (get_bootmode() == BOOTMODE_RECOVERY);
+
+        // Pass 1: base vendor ramdisk fragments (excluding init_boot).
+        for (uint32_t i = 0; i < entry_num; i++) {
+            const uint8_t *entry = table_base + i * entry_size;
+            uint32_t frag_sz = *(const uint32_t *)(entry + 0x00);
+            uint32_t frag_off = *(const uint32_t *)(entry + 0x04);
+            uint32_t frag_type = *(const uint32_t *)(entry + 0x08);
+            const char *frag_name = (const char *)(entry + 0x0C);
+
+            if (strcmp(frag_name, "init_boot") == 0) {
+                continue;
+            }
+            if (frag_type == VENDOR_RAMDISK_TYPE_RECOVERY && !is_recovery) {
+                continue;
+            }
+            if (frag_sz > 0 && frag_off + frag_sz <= vendor_ramdisk_sz) {
+                lk_memcpy(dst + total, vendor_ramdisk_base + frag_off, frag_sz);
+                total += frag_sz;
+            }
+        }
+    } else {
+        lk_memcpy(dst, vendor_ramdisk_base, vendor_ramdisk_sz);
+        total = vendor_ramdisk_sz;
+    }
+
+    // Pass 2: prefer generic ramdisk from boot, fallback to vendor_boot init_boot fragment.
+    if (boot && boot_ramdisk_sz > 0) {
+        const uint8_t *boot_ramdisk = boot + page_size + align_up(kernel_size, page_size);
+        lk_memcpy(dst + total, boot_ramdisk, boot_ramdisk_sz);
+        total += boot_ramdisk_sz;
+    } else if (table_base) {
+        for (uint32_t i = 0; i < entry_num; i++) {
+            const uint8_t *entry = table_base + i * entry_size;
+            uint32_t frag_sz = *(const uint32_t *)(entry + 0x00);
+            uint32_t frag_off = *(const uint32_t *)(entry + 0x04);
+            const char *frag_name = (const char *)(entry + 0x0C);
+
+            if (strcmp(frag_name, "init_boot") == 0 &&
+                frag_sz > 0 && frag_off + frag_sz <= vendor_ramdisk_sz) {
+                lk_memcpy(dst + total, vendor_ramdisk_base + frag_off, frag_sz);
+                total += frag_sz;
+            }
+        }
+    }
+
+    *out_addr = ramdisk_addr;
+    *out_sz = total;
+    return 0;
 }
 
 static void spoof_lock_state(void) {
@@ -204,6 +299,8 @@ void board_early_init(void) {
         recovery_veneer = addr + 28;
         install_veneer(recovery_veneer, (void *)recovery_bootargs_hook);
 #endif
+        load_ramdisk_veneer = addr + 40;
+        install_veneer(load_ramdisk_veneer, (void *)load_ramdisk_hook);
     } else {
         printf("Gale modem verification signature missing; cannot install hooks.\n");
         return;
@@ -258,6 +355,23 @@ void board_late_init(void) {
             printf("Recovery/fastboot mode %d: leaving AVB device_state unlocked.\n",
                    mode);
         }
+    }
+
+    // Bypass the v4 init_boot == NULL check and load generic ramdisk from boot (or fallback to vendor_boot init_boot fragment).
+    addr = SEARCH_PATTERN(LK_START, LK_END, 0x2D00, 0xF000, 0x80A3, 0x66F5);
+    if (addr) {
+        printf("Bypassing init_boot partition check at 0x%08X\n", addr);
+        PATCH_MEM(addr + 0x0, 0x2300); // movs r3, #0
+        PATCH_MEM(addr + 0x2, 0x66F3); // str r3, [r6, #0x6c] (init_boot_addr = 0)
+        PATCH_MEM(addr + 0x4, 0x6733); // str r3, [r6, #0x70] (init_boot_ramdisk_sz = 0)
+        NOP(addr + 0x6, 1);            // nop old str r5, [r6, #0x6c]
+        NOP(addr + 0xC, 2);            // nop old ldr r3, [r5, #0xc]; str r3, [r6, #0x70]
+    }
+
+    addr = SEARCH_PATTERN(LK_START, LK_END, 0xF025, 0xFA4F, 0x4640, 0xF004);
+    if (addr) {
+        printf("Hooking load_ramdisk at 0x%08X\n", addr);
+        PATCH_CALL(addr, load_ramdisk_veneer, TARGET_THUMB);
     }
 
     // Disables the dm-verity corruption warning shown during boot when
