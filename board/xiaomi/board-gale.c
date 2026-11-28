@@ -16,15 +16,31 @@ static int recovery_bootargs_hook(void* fdt, int node, const char* name,
                                   const void* value, int len) {
     // Patch the final bootargs string before LK copies it into the DTB.
     // Updating the length keeps the terminator when "green" grows to "orange".
-    if (get_bootmode() == BOOTMODE_RECOVERY && is_spoofing_enabled() &&
-        cmdline_replace((char*)value, "androidboot.verifiedbootstate=", "green", "orange")) {
-        len = strlen((const char*)value) + 1;
+    if (is_spoofing_enabled()) {
+        bootmode_t mode = get_bootmode();
+        if ((mode == BOOTMODE_RECOVERY || mode == BOOTMODE_ERECOVERY ||
+             mode == BOOTMODE_FASTBOOT) &&
+            cmdline_replace((char*)value, "androidboot.verifiedbootstate=", "green", "orange")) {
+            len = strlen((const char*)value) + 1;
+        }
     }
 
     return ((int (*)(void*, int, const char*, const void*, int))(0x4C43F368 | 1))(
             fdt, node, name, value, len); // Original fdt_setprop().
 }
 #endif
+
+static int get_lock_state_for_bootmode(uint32_t *lock_state) {
+    bootmode_t mode = get_bootmode();
+    if (!is_spoofing_enabled() || mode == BOOTMODE_FASTBOOT ||
+        mode == BOOTMODE_RECOVERY || mode == BOOTMODE_ERECOVERY) {
+        *lock_state = LKS_UNLOCK;
+        return 0;
+    }
+
+    *lock_state = LKS_LOCK;
+    return 0;
+}
 
 static void install_veneer(uint32_t slot, void* target) {
     WRITE32(slot, 0xC004F8DF);     // ldr.w ip, [pc, #4]
@@ -168,19 +184,6 @@ static void spoof_lock_state(void) {
 
     printf("Bootloader lock status spoofing enabled, applying patches.\n");
 
-    // AVB adds device state info to the kernel cmdline, but it
-    // keeps showing "unlocked" even when we want it to say "locked".
-    // This patch forces the cmdline to always use the "locked"
-    // string instead of checking the actual device state.
-    addr = SEARCH_PATTERN(LK_START, LK_END, 0xE92D, 0x4FF0, 0x4691, 0xF102);
-    if (addr) {
-        printf("Found AVB cmdline function at 0x%08X\n", addr);
-
-        // NOP out the code that checks the actual device state,
-        // forcing libavb to always use the "locked" string.
-        NOP(addr + 0x9C, 4);
-    }
-
 #ifdef CONFIG_RECOVERY_CMDLINE_PATCH
     // LK writes bootargs through separate paths for boot header v4 and older
     // images. Hook both writes so the recovery override reaches the kernel.
@@ -270,7 +273,7 @@ void board_early_init(void) {
         // Its body is unreachable after the forced return. Reserve three
         // aligned 12-byte slots there for calls back into the heap payload.
         lock_state_veneer = addr + 4;
-        install_veneer(lock_state_veneer, (void *)get_lock_state);
+        install_veneer(lock_state_veneer, (void *)get_lock_state_for_bootmode);
         install_veneer(addr + 16, (void *)spoof_lock_state);
 #ifdef CONFIG_RECOVERY_CMDLINE_PATCH
         recovery_veneer = addr + 28;
@@ -330,6 +333,25 @@ void board_late_init(void) {
     if (addr) {
         printf("Hooking load_ramdisk at 0x%08X\n", addr);
         PATCH_CALL(addr, load_ramdisk_veneer, TARGET_THUMB);
+    }
+
+    // AVB's device_state selector is pinned to locked for ordinary Android
+    // boots. In recovery/fastbootd keep the original selector so our
+    // mode-aware lock-state hook can report unlocked instead.
+    if (is_spoofing_enabled()) {
+        bootmode_t mode = get_bootmode();
+        if (mode != BOOTMODE_RECOVERY && mode != BOOTMODE_ERECOVERY &&
+            mode != BOOTMODE_FASTBOOT) {
+            addr = SEARCH_PATTERN(LK_START, LK_END, 0xE92D, 0x4FF0, 0x4691, 0xF102);
+            if (addr) {
+                printf("Found AVB cmdline function at 0x%08X; pinning normal boot locked.\n",
+                       addr);
+                NOP(addr + 0x9C, 4);
+            }
+        } else {
+            printf("Recovery/fastboot mode %d: leaving AVB device_state unlocked.\n",
+                   mode);
+        }
     }
 
     // Disables the dm-verity corruption warning shown during boot when
